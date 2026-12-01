@@ -1,0 +1,163 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #FAFAFA;
+  --bg-surface: #FFFFFF;
+  --border-hairline: #E4E4E7;
+  --ink-primary: #09090B;
+  --ink-secondary: #52525B;
+  --scroll-track: #FAFAFA;
+  --scroll-thumb: #D4D4D8;
+  --scroll-thumb-hover: #A1A1AA;
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #09090B;
+  --bg-surface: #111113;
+  --border-hairline: #27272A;
+  --ink-primary: #FAFAFA;
+  --ink-secondary: #A1A1AA;
+  --scroll-track: #09090B;
+  --scroll-thumb: #27272A;
+  --scroll-thumb-hover: #3F3F46;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .dark html,
+  html.dark {
+    letter-spacing: 0.008em;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  code, pre, kbd, samp {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle dual-theme scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--scroll-track);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+}
+
+/* Subtle signal flow along SVG blast graph edges */
+@keyframes signalDash {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.animate-signal-flow {
+  stroke-dasharray: 5 9;
+  animation: signalDash 1.4s linear infinite;
+}
+
+@keyframes voiceBarPulse {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-voice-bar {
+  transform-origin: bottom;
+  animation: voiceBarPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes skeletonShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(161, 161, 170, 0.14) 50%,
+    transparent 100%
+  );
+  animation: skeletonShimmer 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-signal-flow,
+  .animate-voice-bar,
+  .skeleton-shimmer::after {
+    animation: none !important;
+  }
+}
+
+@media print {
+  header,
+  [aria-label="Ask the Crime Scene Co-Pilot"],
+  [aria-label="Hands-Free Voice Mechanic Co-Pilot"],
+  [aria-live="polite"],
+  .no-print {
+    display: none !important;
+  }
+
+  html,
+  body {
+    background: #FFFFFF !important;
+    color: #09090B !important;
+  }
+
+  section {
+    break-inside: avoid;
+    box-shadow: none !important;
+  }
+}
+

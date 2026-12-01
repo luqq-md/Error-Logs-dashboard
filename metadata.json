@@ -1,0 +1,6 @@
+{
+  "name": "AETHER-9",
+  "description": "Universal AI Forensics & Root-Cause Engine for software, operating systems, cloud infrastructure, networking, hardware, mobile, and automotive diagnostics.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
