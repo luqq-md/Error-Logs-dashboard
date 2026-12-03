@@ -12,6 +12,11 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_TEXT_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_FAST_MODEL = 'llama-3.1-8b-instant';
+const GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
+const GROQ_VISION_FALLBACK_MODEL = 'meta-llama/llama-4-maverick-17b-128e-instruct';
 
 const ALLOWED_MIME_PREFIXES = [
   'image/',
@@ -27,11 +32,30 @@ const MAX_ATTACHMENTS = 5;
 const MAX_SINGLE_BASE64_CHARS = 18_000_000; // ~13.5 MB decoded
 const MAX_TEXT_CHARS = 60_000;
 
+function normalizeSecretValue(raw: string | undefined, placeholder: string): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/^Bearer\s+/i, '')
+    .trim();
+  if (!cleaned || cleaned === placeholder) return null;
+  return cleaned;
+}
+
+function getGroqApiKey(): string | null {
+  return normalizeSecretValue(process.env.GROQ_API_KEY, 'MY_GROQ_API_KEY');
+}
+
+function getGeminiApiKey(): string | null {
+  return normalizeSecretValue(process.env.GEMINI_API_KEY, 'MY_GEMINI_API_KEY');
+}
+
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getGeminiApiKey();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add your key in Settings > Secrets.'
+      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
@@ -534,10 +558,10 @@ function generateCaseId(): string {
 function formatGeminiApiError(err: unknown, fallbackMessage: string): { status: number; message: string } {
   const rawMessage = err instanceof Error ? err.message : String(err || '');
 
-  if (rawMessage.includes('GEMINI_API_KEY')) {
+  if (rawMessage.includes('GEMINI_API_KEY') || rawMessage.includes('GROQ_API_KEY')) {
     return {
       status: 503,
-      message: 'GEMINI_API_KEY is not configured on the server. Add your key in Settings > Secrets.',
+      message: 'No AI API key is configured on the server. Add GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
     };
   }
 
@@ -570,29 +594,36 @@ function formatGeminiApiError(err: unknown, fallbackMessage: string): { status: 
     return {
       status: 429,
       message:
-        'Gemini API rate limit or quota exceeded (HTTP 429). Wait a moment and retry, or select a billing-enabled API key in Settings > Secrets.',
+        'AI API rate limit or quota exceeded (HTTP 429). Wait a moment and retry, or configure a billing-enabled GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
     };
   }
 
-  if (parsedCode === 403 || combined.includes('permission_denied') || combined.includes('api_key_invalid') || combined.includes('invalid api key')) {
+  if (
+    parsedCode === 401 ||
+    parsedCode === 403 ||
+    combined.includes('permission_denied') ||
+    combined.includes('api_key_invalid') ||
+    combined.includes('invalid_api_key') ||
+    combined.includes('invalid api key')
+  ) {
     return {
-      status: parsedCode === 400 ? 400 : 403,
+      status: parsedCode === 400 ? 400 : parsedCode === 401 ? 401 : 403,
       message:
-        'Gemini API key was rejected or lacks permission. Verify your key in Settings > Secrets.',
+        'AI API key was rejected or lacks permission. Verify your GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
     };
   }
 
   if (parsedCode === 404 || combined.includes('not_found')) {
     return {
       status: 404,
-      message: `Requested Gemini model (${GEMINI_MODEL}) was not found or is unavailable for this API key.`,
+      message: 'Requested AI model was not found or is unavailable for this API key.',
     };
   }
 
   if (parsedCode === 503 || combined.includes('unavailable') || combined.includes('overloaded')) {
     return {
       status: 503,
-      message: 'Gemini API is temporarily overloaded (HTTP 503). Please retry in a few seconds.',
+      message: 'AI API is temporarily overloaded (HTTP 503). Please retry in a few seconds.',
     };
   }
 
@@ -617,11 +648,14 @@ function isQuotaOrRateLimitError(err: unknown): boolean {
 
 function isAuthError(err: unknown): boolean {
   const errObj = err as { status?: number; code?: number } | null;
-  if (errObj?.status === 403 || errObj?.code === 403) return true;
+  if (errObj?.status === 401 || errObj?.code === 401 || errObj?.status === 403 || errObj?.code === 403) {
+    return true;
+  }
   const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
   return (
     msg.includes('permission_denied') ||
     msg.includes('api_key_invalid') ||
+    msg.includes('invalid_api_key') ||
     msg.includes('invalid api key')
   );
 }
@@ -699,9 +733,10 @@ async function callGeminiWithGroundingAndSchema(
   ai: GoogleGenAI,
   parts: Array<Record<string, unknown>>,
   systemInstruction: string,
-  responseSchema: Record<string, unknown>
+  responseSchema?: Record<string, unknown>
 ): Promise<{ parsed: Record<string, unknown>; groundedSources: { title: string; url: string; sourceType: string }[] }> {
   return executeWithModelFallback(async ({ model, useGrounding }) => {
+    const schemaConfig = responseSchema ? { responseSchema: responseSchema as never } : {};
     try {
       const response = await withTransientRetry(() =>
         ai.models.generateContent({
@@ -711,7 +746,7 @@ async function callGeminiWithGroundingAndSchema(
             systemInstruction,
             ...(useGrounding ? { tools: [{ googleSearch: {} }] } : {}),
             responseMimeType: 'application/json',
-            responseSchema: responseSchema as never,
+            ...schemaConfig,
           },
         })
       );
@@ -728,12 +763,12 @@ async function callGeminiWithGroundingAndSchema(
       const msg = err instanceof Error ? err.message : String(err);
       const lower = msg.toLowerCase();
 
-      // If combining googleSearch + responseSchema is rejected (HTTP 400), split into grounded search pass + structured synthesis pass.
+      // If combining googleSearch + JSON mode/schema is rejected (HTTP 400), split into grounded search pass + structured synthesis pass.
       if (
         useGrounding &&
         !isQuotaOrRateLimitError(err) &&
         !isAuthError(err) &&
-        (msg.includes('400') || lower.includes('tool') || lower.includes('json'))
+        (msg.includes('400') || lower.includes('tool') || lower.includes('json') || lower.includes('schema'))
       ) {
         const searchPass = await withTransientRetry(() =>
           ai.models.generateContent({
@@ -756,14 +791,14 @@ async function callGeminiWithGroundingAndSchema(
               parts: [
                 ...parts,
                 {
-                  text: `\n\n--- VERIFIED WEB-GROUNDED RESEARCH NOTES ---\n${researchNotes}\n\nSynthesize the complete forensic JSON payload strictly adhering to the schema.`,
+                  text: `\n\n--- VERIFIED WEB-GROUNDED RESEARCH NOTES ---\n${researchNotes}\n\nSynthesize the complete forensic JSON payload strictly adhering to the required JSON structure.`,
                 },
               ] as never,
             },
             config: {
               systemInstruction,
               responseMimeType: 'application/json',
-              responseSchema: responseSchema as never,
+              ...schemaConfig,
             },
           })
         );
@@ -780,6 +815,337 @@ async function callGeminiWithGroundingAndSchema(
       throw err;
     }
   });
+}
+
+const GROQ_FORENSIC_JSON_SHAPE = `Return ONLY a single valid JSON object. EVERY top-level field below is MANDATORY and MUST be richly populated (NEVER omit keys, NEVER return empty arrays for nodes, counterfactuals, differentialDiagnosis, verificationChecklist, or timeline):
+- title (string): specific incident headline
+- domain (string): one of "OS / Kernel", "Hardware / BIOS", "Backend / JVM", "Mobile / Native", "Networking", "Cloud / DevOps", "Frontend / Web", "Automotive / OBD-II", "IoT / Appliance", "Database / SQL", "General Systems"
+- stackBadge (string): concise runtime/stack tag
+- severity: "P0 CRITICAL" | "P1 HIGH" | "P2 MODERATE"
+- confidence: integer 0..100
+- estimatedFixTime: string (e.g. "10 min")
+- errorDna: { dataLossRisk, hardwareRisk, blastRadius, fixComplexity } (integers 0..100)
+- verdict: { panic (1-2 calm plain-English sentences), engineer (1-2 deep technical sentences naming exact codes/locks/layers), exec (1-2 concise impact & ETA sentences) }
+- telemetryRibbon: { origin, propagation, failure }
+- safetyInterlock: { triggered (boolean), hazardCategory, warningMessage, requiredBackupFirst }
+- visualEvidenceBoxes: [] if no image attached, else 2-4 items [{ id, label, severity ("critical"|"origin"|"info"), box2d: [ymin, xmin, ymax, xmax] (0..1000 ints), linkedNodeId, detail }]
+- expectedReality: { title, summary, technicalProof, metrics: [{ label, value }] (2-3 items) }
+- actualReality: { title, summary, technicalProof, metrics: [{ label, value }] (2-3 items) }
+- blastGraph: { architectureStyle, nodes: 5-6 items [{ id, label, layer, role ("entry"|"intermediate"|"origin"|"crash"|"noise"), summary, telemetry: [{ key, value, status ("ok"|"warn"|"fail") }], codeOrRegisterSnippet, latencyDelta }], edges: connected items [{ id, from, to, label, isCriticalPath (boolean) }] }
+- counterfactuals: 2-3 items [{ id, label, description, affectedNodeIds: [exact node IDs from blastGraph.nodes], outcomeStatus ("recovered"|"mitigated"), simulatedOutcome, impactDelta }]
+- timeline: 4-5 items [{ id, offset, title, detail, severity ("info"|"warn"|"critical"), linkedNodeId }]
+- fixTiers: { emergency, permanent, nuclear } where EACH tier has { id, title, subtitle, estimatedTime, riskLevel ("Low"|"Medium"|"High"), mode ("code"|"cli"|"hardware"), summary: { panic, engineer, exec }, commands: 1-2 real runnable commands [{ label, shell, command, rollbackCommand }], diff (optional), testFixture (optional), hardwareGuide (optional), downloadKit: { fileName (executable .sh/.ps1/.sql/.py/.diff), mimeType, description, content (real runnable script) } }
+- differentialDiagnosis: MANDATORY EXACTLY 3 competing suspects [{ id, title, probability (integers summing strictly to 100), rationale, eliminationTest, ifTrueSignal }]
+- verificationChecklist: MANDATORY 4-5 numbered steps [{ id, stepNumber, title, action, panicAction, successSignal }]
+- diagnosticProbe: MANDATORY { title, tool, command (real runnable verification command/query, NEVER a placeholder), beforeSignal, afterSignal }
+- deepVault: { rawEvidenceExtract, evidenceFormat, systemFingerprint: [{ label, value }], secondaryDamageWarnings: [string], permanentImmunityRule: { title, kind, ruleContent } }.`;
+
+const GROQ_PIVOT_JSON_SHAPE = `Return ONLY a single valid JSON object with exact keys:
+newHypothesis (string), adjustedDiagnosis (string), nextActions (array of 3 concrete strings), verificationSignal (string).`;
+
+type GroqContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+function convertPartsForGroq(parts: Array<Record<string, unknown>>): {
+  content: string | GroqContentPart[];
+  hasImage: boolean;
+  hasAudioOrVideo: boolean;
+} {
+  const groqParts: GroqContentPart[] = [];
+  let hasImage = false;
+  let hasAudioOrVideo = false;
+
+  for (const part of parts) {
+    if (typeof part.text === 'string' && part.text.trim()) {
+      groqParts.push({ type: 'text', text: part.text });
+    } else if (part.inlineData && typeof part.inlineData === 'object') {
+      const inline = part.inlineData as { mimeType?: string; data?: string };
+      const mime = typeof inline.mimeType === 'string' ? inline.mimeType : '';
+      const data = typeof inline.data === 'string' ? inline.data : '';
+      if (mime.startsWith('image/') && data) {
+        hasImage = true;
+        groqParts.push({
+          type: 'image_url',
+          image_url: { url: `data:${mime};base64,${data}` },
+        });
+      } else if (mime) {
+        if (mime.startsWith('audio/') || mime.startsWith('video/')) {
+          hasAudioOrVideo = true;
+        }
+        groqParts.push({
+          type: 'text',
+          text: `[Attached binary media: ${mime}. Analyze alongside the provided text context.]`,
+        });
+      }
+    }
+  }
+
+  if (!hasImage) {
+    const joined = groqParts
+      .map((p) => (p.type === 'text' ? p.text : ''))
+      .filter(Boolean)
+      .join('\n\n');
+    return { content: joined, hasImage: false, hasAudioOrVideo };
+  }
+
+  return { content: groqParts, hasImage: true, hasAudioOrVideo };
+}
+
+const GROQ_MODELS_URL = 'https://api.groq.com/openai/v1/models';
+let cachedGroqModels: { fetchedAt: number; textModels: string[]; visionModels: string[] } | null = null;
+
+const NON_CHAT_MODEL_RE = /(whisper|tts|playai|orpheus|guard|safeguard|embed|moderation|distil-whisper)/i;
+const VISION_MODEL_RE = /(llama-4|vision|llava|scout|maverick)/i;
+const PREFERRED_TEXT_ORDER = [
+  'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'moonshotai/kimi-k2-instruct',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3-32b',
+  'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
+];
+
+async function discoverGroqModels(groqKey: string): Promise<{ textModels: string[]; visionModels: string[] }> {
+  if (cachedGroqModels && Date.now() - cachedGroqModels.fetchedAt < 10 * 60 * 1000) {
+    return cachedGroqModels;
+  }
+  try {
+    const res = await fetch(GROQ_MODELS_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        'User-Agent': 'aether-9/1.0',
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      return {
+        textModels: [GROQ_TEXT_MODEL, GROQ_FAST_MODEL],
+        visionModels: [GROQ_VISION_MODEL, GROQ_VISION_FALLBACK_MODEL],
+      };
+    }
+    const payload = (await res.json()) as { data?: Array<{ id?: string; active?: boolean }> };
+    const ids = (payload.data ?? [])
+      .filter((m) => m && typeof m.id === 'string' && m.active !== false && !NON_CHAT_MODEL_RE.test(m.id))
+      .map((m) => m.id as string);
+
+    const rank = (id: string) => {
+      const idx = PREFERRED_TEXT_ORDER.findIndex((p) => id === p || id.includes(p));
+      return idx === -1 ? 999 : idx;
+    };
+
+    const sortedText = [...ids].sort((a, b) => rank(a) - rank(b));
+    const sortedVision = sortedText.filter((id) => VISION_MODEL_RE.test(id));
+
+    const result = {
+      fetchedAt: Date.now(),
+      textModels: sortedText.length > 0 ? sortedText.slice(0, 4) : [GROQ_TEXT_MODEL, GROQ_FAST_MODEL],
+      visionModels: sortedVision.length > 0 ? sortedVision.slice(0, 3) : [GROQ_VISION_MODEL, GROQ_VISION_FALLBACK_MODEL],
+    };
+    cachedGroqModels = result;
+    return result;
+  } catch {
+    return {
+      textModels: [GROQ_TEXT_MODEL, GROQ_FAST_MODEL],
+      visionModels: [GROQ_VISION_MODEL, GROQ_VISION_FALLBACK_MODEL],
+    };
+  }
+}
+
+async function callGroqChatCompletion(options: {
+  systemInstruction: string;
+  userContent: string | GroqContentPart[];
+  hasImage?: boolean;
+  expectJson?: boolean;
+}): Promise<string> {
+  const groqKey = getGroqApiKey();
+  if (!groqKey) {
+    throw new Error('GROQ_API_KEY is not configured on the server.');
+  }
+
+  const discovered = await discoverGroqModels(groqKey);
+  const candidateModels = options.hasImage ? discovered.visionModels : discovered.textModels;
+
+  let lastErr: unknown;
+  for (let i = 0; i < candidateModels.length; i++) {
+    const model = candidateModels[i];
+    // For structured JSON, try strict json_object mode first, then plain JSON-prompted mode if Groq returns 400 json_validate_failed
+    const jsonModes = options.expectJson ? [true, false] : [false];
+
+    for (const useJsonMode of jsonModes) {
+      try {
+        const isReasoningOssModel = /^openai\/gpt-oss/i.test(model);
+        const res = await fetch(GROQ_API_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${groqKey}`,
+            'User-Agent': 'aether-9/1.0',
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: options.systemInstruction },
+              { role: 'user', content: options.userContent },
+            ],
+            temperature: 0.2,
+            max_tokens: options.expectJson ? 8192 : 1200,
+            ...(isReasoningOssModel ? { reasoning_effort: 'low' } : {}),
+            ...(useJsonMode ? { response_format: { type: 'json_object' } } : {}),
+          }),
+          signal: AbortSignal.timeout(45_000),
+        });
+
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          const err = new Error(`Groq API HTTP ${res.status} (${model}): ${errBody.slice(0, 260)}`) as Error & {
+            status?: number;
+          };
+          err.status = res.status;
+          if (useJsonMode && res.status === 400) {
+            lastErr = err;
+            continue;
+          }
+          if ((res.status === 429 || res.status === 503 || res.status === 404 || res.status === 400) && i < candidateModels.length - 1) {
+            lastErr = err;
+            break;
+          }
+          throw err;
+        }
+
+        const payload = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const text = (payload?.choices?.[0]?.message?.content ?? '').trim();
+        if (!text) {
+          throw new Error('Empty response received from Groq API.');
+        }
+        return text;
+      } catch (err) {
+        lastErr = err;
+        if (
+          (isQuotaOrRateLimitError(err) || isTransientOverloadError(err)) &&
+          i < candidateModels.length - 1
+        ) {
+          break;
+        }
+        if (useJsonMode) continue;
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function runStructuredForensicsWithFallback(options: {
+  parts: Array<Record<string, unknown>>;
+  systemInstruction: string;
+  responseSchema?: Record<string, unknown>;
+  groqJsonShape: string;
+}): Promise<{
+  parsed: Record<string, unknown>;
+  groundedSources: { title: string; url: string; sourceType: string }[];
+  provider: 'gemini' | 'groq';
+}> {
+  const hasGemini = Boolean(getGeminiApiKey());
+  const hasGroq = Boolean(getGroqApiKey());
+  const groqConverted = convertPartsForGroq(options.parts);
+  const forceGemini = process.env.AI_PROVIDER?.toLowerCase() === 'gemini';
+  // Prefer Groq when GROQ_API_KEY is explicitly configured (except for audio/video which Gemini handles natively)
+  const preferGroq = hasGroq && !forceGemini && !groqConverted.hasAudioOrVideo;
+  const fullJsonInstruction = `${options.systemInstruction}\n\n${options.groqJsonShape}`;
+
+  const isIncompleteForensicCase = (obj: Record<string, unknown>): boolean => {
+    if (options.responseSchema) return false; // Only enforce full dossier richness for /api/analyze
+    const diffList = Array.isArray(obj.differentialDiagnosis) ? obj.differentialDiagnosis : [];
+    const stepsList = Array.isArray(obj.verificationChecklist) ? obj.verificationChecklist : [];
+    const probe = obj.diagnosticProbe && typeof obj.diagnosticProbe === 'object'
+      ? (obj.diagnosticProbe as Record<string, unknown>)
+      : null;
+    const probeCmd = typeof probe?.command === 'string' ? probe.command.trim() : '';
+    return diffList.length < 2 || stepsList.length < 3 || probeCmd.length < 4;
+  };
+
+  const tryGroq = async () => {
+    const raw = await callGroqChatCompletion({
+      systemInstruction: fullJsonInstruction,
+      userContent: groqConverted.content,
+      hasImage: groqConverted.hasImage,
+      expectJson: true,
+    });
+    let parsed = parseJsonRobust(raw);
+
+    if (isIncompleteForensicCase(parsed)) {
+      try {
+        const retryInstruction = `${fullJsonInstruction}\n\nCRITICAL CORRECTION: Your previous draft omitted required sections. You MUST include 3 non-empty items in differentialDiagnosis (summing to 100), 4-5 non-empty steps in verificationChecklist, a real runnable diagnosticProbe.command, and 5-6 blastGraph.nodes.`;
+        const retryRaw = await callGroqChatCompletion({
+          systemInstruction: retryInstruction,
+          userContent: groqConverted.content,
+          hasImage: groqConverted.hasImage,
+          expectJson: true,
+        });
+        const retryParsed = parseJsonRobust(retryRaw);
+        if (!isIncompleteForensicCase(retryParsed)) {
+          parsed = retryParsed;
+        }
+      } catch {
+        // Keep initial parsed JSON and let normalizeForensicCase fill any missing sections cleanly
+      }
+    }
+
+    return {
+      parsed,
+      groundedSources: [] as { title: string; url: string; sourceType: string }[],
+      provider: 'groq' as const,
+    };
+  };
+
+  const tryGemini = async () => {
+    const ai = getAiClient();
+    const result = await callGeminiWithGroundingAndSchema(
+      ai,
+      options.parts,
+      options.responseSchema ? options.systemInstruction : fullJsonInstruction,
+      options.responseSchema
+    );
+    return { ...result, provider: 'gemini' as const };
+  };
+
+  if (preferGroq || (!hasGemini && hasGroq)) {
+    try {
+      return await tryGroq();
+    } catch (groqErr) {
+      const groqReason = groqErr instanceof Error ? groqErr.message.slice(0, 160) : 'unavailable';
+      if (hasGemini) {
+        console.warn(`[AETHER-9] Groq unavailable (${groqReason}), failing over to Gemini.`);
+        try {
+          return await tryGemini();
+        } catch (geminiErr) {
+          if (isAuthError(groqErr)) throw groqErr;
+          const gMsg = geminiErr instanceof Error ? geminiErr.message.slice(0, 120) : 'unavailable';
+          const combined = new Error(`Both providers failed. Groq: ${groqReason} | Gemini: ${gMsg}`) as Error & {
+            status?: number;
+          };
+          combined.status = (groqErr as { status?: number })?.status || (geminiErr as { status?: number })?.status || 503;
+          throw combined;
+        }
+      }
+      throw groqErr;
+    }
+  }
+
+  try {
+    return await tryGemini();
+  } catch (geminiErr) {
+    if (hasGroq) {
+      console.warn('[AETHER-9] Gemini unavailable, failing over to Groq.');
+      return await tryGroq();
+    }
+    throw geminiErr;
+  }
 }
 
 async function createServer() {
@@ -804,7 +1170,15 @@ async function createServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'aether-9', model: GEMINI_MODEL });
+    res.json({
+      ok: true,
+      service: 'aether-9',
+      model: GEMINI_MODEL,
+      providers: {
+        gemini: Boolean(getGeminiApiKey()),
+        groq: Boolean(getGroqApiKey()),
+      },
+    });
   });
 
   app.post('/api/analyze', async (req, res) => {
@@ -874,13 +1248,11 @@ async function createServer() {
       ];
       parts.push({ text: promptLines.join('\n') });
 
-      const ai = getAiClient();
-      const { parsed, groundedSources } = await callGeminiWithGroundingAndSchema(
-        ai,
+      const { parsed, groundedSources, provider } = await runStructuredForensicsWithFallback({
         parts,
-        ANALYZE_SYSTEM_INSTRUCTION,
-        forensicCaseResponseSchema
-      );
+        systemInstruction: ANALYZE_SYSTEM_INSTRUCTION,
+        groqJsonShape: GROQ_FORENSIC_JSON_SHAPE,
+      });
 
       const caseId = generateCaseId();
       const visualBoxes = Array.isArray(parsed.visualEvidenceBoxes)
@@ -900,7 +1272,7 @@ async function createServer() {
         visualEvidenceBoxes: visualBoxes,
       };
 
-      return res.json({ analysis: result, groundedSources });
+      return res.json({ analysis: result, groundedSources, provider });
     } catch (err) {
       const { status, message } = formatGeminiApiError(err, 'Forensic analysis failed.');
       if (status === 429 || status === 503 || status === 403 || status === 400) {
@@ -928,7 +1300,6 @@ async function createServer() {
         return res.status(400).json({ error: 'Missing case context or failed verification step.' });
       }
 
-      const ai = getAiClient();
       const prompt = [
         `Active Incident Context:\n${caseContext}`,
         `\nVerification Step That Did NOT Work:\n${failedStep}`,
@@ -936,12 +1307,13 @@ async function createServer() {
         '\nRecalibrate immediately: rule out the first hypothesis branch, identify the next highest-probability root cause, and provide 3 concrete next actions plus an observable verification signal.',
       ].join('\n');
 
-      const { parsed, groundedSources } = await callGeminiWithGroundingAndSchema(
-        ai,
-        [{ text: prompt }],
-        'You are AETHER-9 Adaptive Repair Pivot Engine. Return crisp, decisive, zero-dead-end next steps grounded in real-world engineering facts.',
-        pivotResponseSchema
-      );
+      const { parsed, groundedSources } = await runStructuredForensicsWithFallback({
+        parts: [{ text: prompt }],
+        systemInstruction:
+          'You are AETHER-9 Adaptive Repair Pivot Engine. Return crisp, decisive, zero-dead-end next steps grounded in real-world engineering facts.',
+        responseSchema: pivotResponseSchema,
+        groqJsonShape: GROQ_PIVOT_JSON_SHAPE,
+      });
 
       const nextActions = Array.isArray(parsed.nextActions)
         ? parsed.nextActions.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
@@ -1008,44 +1380,97 @@ async function createServer() {
         .filter(Boolean)
         .join('\n');
 
-      const ai = getAiClient();
-      const { answer, sources } = await executeWithModelFallback(async ({ model, useGrounding }) => {
-        const response = await withTransientRetry(() =>
-          ai.models.generateContent({
-            model,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `ACTIVE CRIME SCENE DOSSIER:\n${caseContext}\n\nPRIOR Q&A:\n${historyText || '(none)'}\n\nUSER QUESTION:\n${question}`,
-                  },
-                ],
+      const chatPrompt = `ACTIVE CRIME SCENE DOSSIER:\n${caseContext}\n\nPRIOR Q&A:\n${historyText || '(none)'}\n\nUSER QUESTION:\n${question}`;
+      const chatSystem =
+        'You are AETHER-9 Crime-Scene Co-Pilot. Answer concisely, directly, and practically based strictly on the active incident dossier and real-world engineering ground truth. Format replies cleanly for a compact side drawer using short paragraphs, numbered/bulleted steps, and concise command snippets — NEVER output Markdown pipe tables (|...|).';
+
+      const hasGemini = Boolean(getGeminiApiKey());
+      const hasGroq = Boolean(getGroqApiKey());
+      const preferGroq = hasGroq && process.env.AI_PROVIDER?.toLowerCase() !== 'gemini';
+
+      const tryGeminiChat = async () => {
+        const ai = getAiClient();
+        return executeWithModelFallback(async ({ model, useGrounding }) => {
+          const response = await withTransientRetry(() =>
+            ai.models.generateContent({
+              model,
+              contents: [{ role: 'user', parts: [{ text: chatPrompt }] }],
+              config: {
+                systemInstruction: chatSystem,
+                ...(useGrounding ? { tools: [{ googleSearch: {} }] } : {}),
               },
-            ],
-            config: {
-              systemInstruction:
-                'You are AETHER-9 Crime-Scene Co-Pilot. Answer concisely, directly, and practically based strictly on the active incident dossier and real-world engineering ground truth. Use clean structure, concrete commands or steps when useful, and zero fluff.',
-              ...(useGrounding ? { tools: [{ googleSearch: {} }] } : {}),
-            },
-          })
-        );
+            })
+          );
 
-        const text = (response.text ?? '').trim();
-        if (!text) {
-          throw new Error('No response returned from Gemini.');
-        }
+          const text = (response.text ?? '').trim();
+          if (!text) {
+            throw new Error('No response returned from Gemini.');
+          }
 
+          return {
+            answer: text,
+            sources: useGrounding ? extractGroundedSources(response) : [],
+            provider: 'gemini' as const,
+          };
+        });
+      };
+
+      const tryGroqChat = async () => {
+        const text = await callGroqChatCompletion({
+          systemInstruction: chatSystem,
+          userContent: chatPrompt,
+          hasImage: false,
+          expectJson: false,
+        });
         return {
           answer: text,
-          sources: useGrounding ? extractGroundedSources(response) : [],
+          sources: [] as { title: string; url: string; sourceType: string }[],
+          provider: 'groq' as const,
         };
-      });
+      };
 
-      return res.json({
-        answer,
-        sources,
-      });
+      let result: {
+        answer: string;
+        sources: { title: string; url: string; sourceType: string }[];
+        provider: 'gemini' | 'groq';
+      };
+
+      if (preferGroq || (!hasGemini && hasGroq)) {
+        try {
+          result = await tryGroqChat();
+        } catch (groqErr) {
+          const groqReason = groqErr instanceof Error ? groqErr.message.slice(0, 160) : 'unavailable';
+          if (hasGemini) {
+            console.warn(`[AETHER-9 /api/chat] Groq unavailable (${groqReason}), failing over to Gemini.`);
+            try {
+              result = await tryGeminiChat();
+            } catch (geminiErr) {
+              if (isAuthError(groqErr)) throw groqErr;
+              const gMsg = geminiErr instanceof Error ? geminiErr.message.slice(0, 120) : 'unavailable';
+              const combined = new Error(`Both providers failed. Groq: ${groqReason} | Gemini: ${gMsg}`) as Error & {
+                status?: number;
+              };
+              combined.status = (groqErr as { status?: number })?.status || (geminiErr as { status?: number })?.status || 503;
+              throw combined;
+            }
+          } else {
+            throw groqErr;
+          }
+        }
+      } else {
+        try {
+          result = await tryGeminiChat();
+        } catch (geminiErr) {
+          if (hasGroq) {
+            console.warn('[AETHER-9 /api/chat] Gemini unavailable, failing over to Groq.');
+            result = await tryGroqChat();
+          } else {
+            throw geminiErr;
+          }
+        }
+      }
+
+      return res.json(result);
     } catch (err) {
       const { status, message } = formatGeminiApiError(err, 'Crime-scene query failed.');
       if (status === 429 || status === 503 || status === 403 || status === 400) {

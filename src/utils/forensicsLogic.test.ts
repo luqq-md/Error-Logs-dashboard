@@ -659,4 +659,69 @@ test('filterVaultCases filters accurately by Open and Resolved status alongside 
   assert.equal(filterVaultCases([openCase, resolvedCase], 'Fixed', 'Backend / JVM', 'Resolved').length, 1);
 });
 
+test('normalizeForensicCase synthesizes non-empty suspects (summing to 100), checklist steps, counterfactuals, and probe from partial AI output', () => {
+  const sparse = normalizeForensicCase({
+    title: 'PostgreSQL Deadlock on checkout_orders',
+    domain: 'Database / SQL',
+    verdict: {
+      panic: 'Two checkout updates blocked each other.',
+      engineer: 'Inverted row lock order triggered SQLSTATE 40P01.',
+      exec: 'Checkout requests stalled due to DB lock contention.',
+    },
+    telemetryRibbon: {
+      origin: 'OrderService.updateOrder',
+      propagation: 'PostgreSQL Row Locks',
+      failure: 'SQLSTATE 40P01 deadlock detected',
+    },
+    fixTiers: {
+      emergency: {
+        id: 'emergency',
+        title: 'Terminate Blocking PID',
+        subtitle: 'Clear active deadlock waiter',
+        estimatedTime: '60s',
+        riskLevel: 'Low',
+        mode: 'cli',
+        summary: { panic: 'Clear stuck query', engineer: 'Inspect pg_locks and terminate blocker', exec: 'Unblock checkout' },
+        commands: [
+          {
+            label: 'Check waiting locks',
+            shell: 'psql',
+            command: 'SELECT pid, state, query FROM pg_stat_activity WHERE wait_event_type = \'Lock\';',
+          },
+        ],
+        downloadKit: { fileName: 'unblock.sql', mimeType: 'application/sql', description: 'SQL unblock', content: 'SELECT 1;' },
+      },
+    },
+    differentialDiagnosis: [],
+    verificationChecklist: [],
+    counterfactuals: [],
+    diagnosticProbe: {},
+  });
+
+  assert.equal(sparse.differentialDiagnosis.length, 3);
+  assert.equal(
+    sparse.differentialDiagnosis.reduce((sum, s) => sum + s.probability, 0),
+    100
+  );
+  assert.ok(sparse.differentialDiagnosis[0].title.includes('OrderService.updateOrder'));
+  assert.ok(sparse.verificationChecklist.length >= 4);
+  assert.ok(sparse.counterfactuals.length >= 2);
+  assert.ok(sparse.diagnosticProbe.command.includes('pg_stat_activity'));
+
+  // Also normalizes non-100 probability sums when AI returns rough numbers
+  const roughProbs = normalizeForensicCase({
+    title: 'Rough Probabilities',
+    differentialDiagnosis: [
+      { id: 's1', title: 'Cause A', probability: 50 },
+      { id: 's2', title: 'Cause B', probability: 25 },
+      { id: 's3', title: 'Cause C', probability: 5 },
+    ],
+  });
+  assert.equal(
+    roughProbs.differentialDiagnosis.reduce((sum, s) => sum + s.probability, 0),
+    100
+  );
+});
+
+
 
